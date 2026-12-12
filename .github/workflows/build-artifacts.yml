@@ -1,20 +1,20 @@
 name: Build Web & Desktop Artifacts
 
-# 从上游 fork 的仓库里一键打包 Web 端 + 桌面客户端，产物全部作为
-# GitHub Actions artifacts 上传，不依赖 COS / PyPI 等外部密钥。
+# 从上游 fork 的仓库里一键打包 Web 端 + 桌面客户端，并把产物发布到
+# GitHub Release（同时保留 Actions artifacts），不依赖 COS / PyPI 等外部密钥。
 #
-# 触发方式：纯手动 workflow_dispatch，产物作为 Actions artifacts 保存，
-#   不写 Release、不依赖任何外部密钥，因此不会与官方 release.yml /
-#   octop-desktop.yml 的 v* tag 发版流程重复构建。
+# 触发方式：纯手动 workflow_dispatch。可用 release_tag 指定要发布的 tag，
+#   留空则用 pyproject.toml 里的版本号（v<version>）；upload_release=false 时
+#   只产出 artifacts、不写 Release。
 #
-# 构建产物（均可在工作流运行页下载）：
-#   - web-dist:            octop-<ver>.whl + octop-<ver>.tar.gz（含 web 控制台）
-#   - dashboard-static:    Octop-dashboard-static-<ver>.zip（纯前端静态文件）
+# 发布到 Release 的产物：
+#   - octop-<ver>.whl + octop-<ver>.tar.gz（含 web 控制台）
+#   - Octop-dashboard-static-<ver>.zip（纯前端静态文件）
 #   - Octop-portable-*:    green portable zip（每个平台一个）
 #   - Octop-desktop-*:     原生安装包（mac dmg/zip、win exe、linux deb/rpm）
 #
-# 说明：桌面端步骤与官方 octop-desktop.yml 一致，但去掉了 Release/COS 上传，
-# 只保留打包；action 版本沿用官方挑选的 node24 主版本。
+# 说明：桌面端步骤与官方 octop-desktop.yml 一致，但去掉了 COS 上传；
+# action 版本沿用官方挑选的 node24 主版本。
 
 on:
   workflow_dispatch:
@@ -31,6 +31,14 @@ on:
         description: "Desktop platforms (comma-separated, or 'all' for all 6)"
         type: string
         default: "windows-amd64,darwin-arm64,linux-amd64"
+      release_tag:
+        description: "GitHub Release tag (blank = v<version> from pyproject.toml)"
+        type: string
+        default: ""
+      upload_release:
+        description: "Upload build artifacts to a GitHub Release"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -387,3 +395,78 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # 汇总全部产物到一个 GitHub Release（创建或更新）。
+  release:
+    name: Publish artifacts to GitHub Release
+    needs: [dashboard, web-wheel, select-platforms, desktop]
+    # always(): 即使 component=web 时 desktop 被跳过、或 component=desktop 时
+    # web-wheel 被跳过，仍要把已构建的产物发到 Release。
+    if: >-
+      always() && !cancelled() &&
+      inputs.upload_release == true &&
+      needs.dashboard.result == 'success' &&
+      (needs.web-wheel.result == 'success' || needs.web-wheel.result == 'skipped') &&
+      (needs.desktop.result == 'success' || needs.desktop.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve release tag & version
+        id: rel
+        run: |
+          set -euo pipefail
+          VER=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pyproject.toml | head -1)
+          echo "version=${VER}"
+          tag="${{ inputs.release_tag }}"
+          if [[ -z "$tag" ]]; then tag="v${VER}"; fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "release tag=${tag}"
+
+      # v8 的 skip-decompress 保持 archive:false 上传的原始 zip/dmg/exe 不被解开。
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Octop-*
+          path: release-assets
+          merge-multiple: true
+          skip-decompress: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: web-dist
+          path: release-assets
+          merge-multiple: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dashboard-static
+          path: release-assets
+          merge-multiple: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: List release assets
+        run: |
+          set -euo pipefail
+          ls -lh release-assets/
+          if find release-assets -mindepth 1 -maxdepth 1 -type f | grep -q .; then
+            echo "assets ready"
+          else
+            echo "no release assets found" >&2
+            exit 1
+          fi
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: Octop ${{ steps.rel.outputs.version }}
+          files: release-assets/*
+          fail_on_unmatched_files: true
+          generate_release_notes: false
+          # upsert：tag 已存在时追加/覆盖资源，不报错。
