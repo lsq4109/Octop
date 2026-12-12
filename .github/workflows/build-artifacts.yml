@@ -1,42 +1,29 @@
-name: Build Web & Desktop Artifacts
+name: Build Branded Web & Desktop Artifacts
 
-# 从上游 fork 的仓库里一键打包 Web 端 + 桌面客户端，并把产物发布到
-# GitHub Release（同时保留 Actions artifacts），不依赖 COS / PyPI 等外部密钥。
+# 一次运行打包 branding/brands.json 里定义的全部品牌（默认两套），每套都产出
+# Web（wheel + sdist、dashboard 静态包）与桌面客户端（portable zip + 原生安装包），
+# 并分别发布到各自的 GitHub Release，不依赖 COS / PyPI 等外部密钥。
 #
-# 触发方式：纯手动 workflow_dispatch。可用 release_tag 指定要发布的 tag，
-#   留空则用 pyproject.toml 里的版本号（v<version>）；upload_release=false 时
-#   只产出 artifacts、不写 Release。
+# 品牌切换由 branding/apply_brand.py 完成：按固定文件名覆盖 logo/图标，并对
+# 产品名、appId、产物名前缀、主题色做带断言的精确替换。要加/改品牌，只改
+# branding/brands.json 和对应 branding/<id>/assets/ 里的图片，无需动本文件。
 #
-# 发布到 Release 的产物：
-#   - octop-<ver>.whl + octop-<ver>.tar.gz（含 web 控制台）
-#   - Octop-dashboard-static-<ver>.zip（纯前端静态文件）
-#   - Octop-portable-*:    green portable zip（每个平台一个）
-#   - Octop-desktop-*:     原生安装包（mac dmg/zip、win exe、linux deb/rpm）
+# 触发方式：纯手动 workflow_dispatch。
+#   - platforms:       要构建的桌面平台（逗号分隔，或 all 表示全部 6 个）
+#   - upload_release:  true=发布到各自 Release；false=只产出 Actions artifacts
 #
-# 说明：桌面端步骤与官方 octop-desktop.yml 一致，但去掉了 COS 上传；
-# action 版本沿用官方挑选的 node24 主版本。
+# Release 隔离：tag = <artifact_prefix>-v<version>（如 StarSea-v1.0.3b12），
+#   artifact 与产物文件名也带 <artifact_prefix>，两套品牌互不覆盖。
 
 on:
   workflow_dispatch:
     inputs:
-      component:
-        description: "Build scope: all / web / desktop"
-        type: choice
-        options:
-          - all
-          - web
-          - desktop
-        default: all
       platforms:
         description: "Desktop platforms (comma-separated, or 'all' for all 6)"
         type: string
         default: "windows-amd64,darwin-arm64,linux-amd64"
-      release_tag:
-        description: "GitHub Release tag (blank = v<version> from pyproject.toml)"
-        type: string
-        default: ""
       upload_release:
-        description: "Upload build artifacts to a GitHub Release"
+        description: "Upload build artifacts to per-brand GitHub Releases"
         type: boolean
         default: true
 
@@ -56,12 +43,102 @@ env:
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────
-  # 前端只构建一次，web 与 desktop 两个方向都复用这份产物。
-  dashboard:
-    name: Build dashboard
+  # 读取品牌清单与平台清单，产出下游各 job 使用的矩阵。
+  prepare:
+    name: Prepare brand & platform matrix
     runs-on: ubuntu-24.04
+    outputs:
+      brands: ${{ steps.set.outputs.brands }}
+      desktop: ${{ steps.set.outputs.desktop }}
+      has_platforms: ${{ steps.set.outputs.has_platforms }}
     steps:
       - uses: actions/checkout@v5
+
+      - id: set
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'windows-amd64,darwin-arm64,linux-amd64' }}
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import json
+          import os
+
+          all_plats = {
+              "linux-amd64": "ubuntu-24.04",
+              "linux-arm64": "ubuntu-24.04-arm",
+              "darwin-arm64": "macos-15",
+              "darwin-amd64": "macos-15-intel",
+              "windows-amd64": "windows-latest",
+              "windows-arm64": "windows-11-arm",
+          }
+          brands = json.load(open("branding/brands.json", encoding="utf-8"))["products"]
+          if not brands:
+              raise SystemExit("no brands configured in branding/brands.json")
+          ids = [b["id"] for b in brands]
+          prefixes = [b["artifact_prefix"] for b in brands]
+          if len(set(ids)) != len(ids) or len(set(prefixes)) != len(prefixes):
+              raise SystemExit("brand ids and artifact_prefix must be unique")
+
+          # dashboard / web-wheel 只需品牌维度。
+          brand_rows = [
+              {"brand": b["id"], "prefix": b["artifact_prefix"],
+               "display": b["display_name"]}
+              for b in brands
+          ]
+          brands_matrix = {"include": brand_rows}
+
+          # desktop 需要 品牌 × 平台 的笛卡尔积。
+          raw = (os.environ.get("PLATFORMS") or "all").lower().replace(" ", "")
+          if raw == "all":
+              wanted = list(all_plats)
+          else:
+              wanted = [p for p in raw.split(",") if p]
+              unknown = [p for p in wanted if p not in all_plats]
+              if unknown:
+                  raise SystemExit(f"unknown platform(s): {', '.join(unknown)}")
+          desktop_rows = [
+              {"brand": b["id"], "prefix": b["artifact_prefix"],
+               "display": b["display_name"], "plat": p,
+               "os": all_plats[p], "arch": p.rsplit("-", 1)[1]}
+              for b in brands for p in wanted
+          ]
+          has = "true" if desktop_rows else "false"
+          desktop_matrix = {"include": desktop_rows or [
+              {"brand": "none", "prefix": "none", "display": "none",
+               "plat": "none", "os": "ubuntu-24.04", "arch": "none"}
+          ]}
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"brands={json.dumps(brands_matrix, separators=(',', ':'))}\n")
+              fh.write(f"desktop={json.dumps(desktop_matrix, separators=(',', ':'))}\n")
+              fh.write(f"has_platforms={has}\n")
+          print("brands:", [b["id"] for b in brands])
+          print("platforms:", wanted)
+          print("desktop jobs:", len(desktop_rows))
+          PY
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # 每个品牌各构建一次前端：先应用品牌（logo + 名称），再 build-frontend。
+  # 产物供 web-wheel / desktop 复用。
+  dashboard:
+    name: Build dashboard (${{ matrix.display }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.brands) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Apply brand
+        run: |
+          set -euo pipefail
+          python3 branding/apply_brand.py apply "${{ matrix.brand }}" --env-file "$GITHUB_ENV"
+          python3 branding/apply_brand.py check "${{ matrix.brand }}"
 
       - uses: actions/setup-node@v5
         with:
@@ -84,30 +161,32 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          (cd src/octop/dashboard && zip -qr "$GITHUB_WORKSPACE/artifacts/Octop-dashboard-static-${OCTOP_VERSION}.zip" .)
+          (cd src/octop/dashboard && zip -qr "$GITHUB_WORKSPACE/artifacts/${{ matrix.prefix }}-dashboard-static-${OCTOP_VERSION}.zip" .)
           ls -lh artifacts/
 
-      # dashboard-dist 供 web-wheel / desktop 复用（见官方 octop-desktop.yml 的下载路径）。
+      # 内部中间产物：名字不带 prefix 前缀，避免被 Release 的 <prefix>-* 匹配到。
       - uses: actions/upload-artifact@v7
         with:
-          name: dashboard-dist
+          name: dashboard-dist-${{ matrix.prefix }}
           path: src/octop/dashboard/
           if-no-files-found: error
           retention-days: 7
 
       - uses: actions/upload-artifact@v7
         with:
-          name: dashboard-static
-          path: artifacts/Octop-dashboard-static-*.zip
+          name: ${{ matrix.prefix }}-dashboard-static
+          path: artifacts/${{ matrix.prefix }}-dashboard-static-*.zip
           if-no-files-found: error
           retention-days: 14
 
   # wheel + sdist（web 控制台已编译进 wheel，pip 安装后 octop run 即提供 web 服务）。
   web-wheel:
-    name: Build web wheel + sdist
-    if: ${{ inputs.component == 'all' || inputs.component == 'web' }}
-    needs: dashboard
+    name: Build web wheel + sdist (${{ matrix.display }})
+    needs: [prepare, dashboard]
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.brands) }}
     steps:
       - uses: actions/checkout@v5
 
@@ -118,7 +197,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: dashboard-dist
+          name: dashboard-dist-${{ matrix.prefix }}
           path: src/octop/dashboard
 
       - name: Build wheel + sdist
@@ -129,65 +208,17 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: web-dist
+          name: ${{ matrix.prefix }}-web-dist
           path: dist/
           if-no-files-found: error
           retention-days: 14
 
-  # 只在真正需要打包桌面端时生成 matrix；空矩阵用占位项 + has_platforms 跳过。
-  select-platforms:
-    name: Select desktop platforms
-    if: ${{ inputs.component == 'all' || inputs.component == 'desktop' }}
-    runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.set.outputs.matrix }}
-      has_platforms: ${{ steps.set.outputs.has_platforms }}
-    steps:
-      - id: set
-        env:
-          COMPONENT: ${{ inputs.component }}
-          PLATFORMS: ${{ inputs.platforms || 'windows-amd64,darwin-arm64,linux-amd64' }}
-        run: |
-          set -euo pipefail
-          python3 <<'PY'
-          import json
-          import os
-
-          # 可选：input 填 "all" 时展开到官方全部 6 个变体。
-          all_plats = {
-              "linux-amd64": "ubuntu-24.04",
-              "linux-arm64": "ubuntu-24.04-arm",
-              "darwin-arm64": "macos-15",
-              "darwin-amd64": "macos-15-intel",
-              "windows-amd64": "windows-latest",
-              "windows-arm64": "windows-11-arm",
-          }
-          component = (os.environ.get("COMPONENT") or "all").lower()
-          raw = (os.environ.get("PLATFORMS") or "all").lower().replace(" ", "")
-          if component == "web":
-              wanted = []
-          elif raw == "all":
-              wanted = list(all_plats)
-          else:
-              wanted = [p for p in raw.split(",") if p]
-              unknown = [p for p in wanted if p not in all_plats]
-              if unknown:
-                  raise SystemExit(f"unknown platform(s): {', '.join(unknown)}")
-          selected = [{"plat": p, "os": all_plats[p], "arch": p.rsplit("-", 1)[1]} for p in wanted]
-          has = "true" if selected else "false"
-          matrix = {"include": selected or [{"plat": "none", "os": "ubuntu-24.04", "arch": "none"}]}
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
-              fh.write(f"has_platforms={has}\n")
-          print("has_platforms:", has)
-          print(json.dumps(matrix, indent=2))
-          PY
-
-  # 每个原生 runner：green portable zip + Electron 原生安装包，全部作为 artifacts。
+  # ─────────────────────────────────────────────────────────────────────────
+  # 每个 品牌 × 平台：应用品牌 → green portable zip → Electron 原生安装包。
   desktop:
-    name: ${{ matrix.plat }}
-    needs: [dashboard, select-platforms]
-    if: ${{ needs.select-platforms.outputs.has_platforms == 'true' }}
+    name: ${{ matrix.display }} · ${{ matrix.plat }}
+    needs: [prepare, dashboard]
+    if: ${{ needs.prepare.outputs.has_platforms == 'true' }}
     runs-on: ${{ matrix.os }}
     env:
       # 固定 host 判定，避免 x64 Git Bash 在 arm runner 上误判为交叉编译。
@@ -202,12 +233,23 @@ jobs:
       APPLE_TEAM_ID: ""
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.desktop) }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Apply brand
+        run: |
+          set -euo pipefail
+          python branding/apply_brand.py apply "${{ matrix.brand }}" --env-file "$GITHUB_ENV"
+          python branding/apply_brand.py check "${{ matrix.brand }}"
 
       - name: Read package version
         run: |
@@ -216,16 +258,11 @@ jobs:
           echo "OCTOP_VERSION=${VER}" >> "$GITHUB_ENV"
           echo "version=${VER}"
 
-      # 复用 dashboard job 的前端产物，避免每个平台重复构建 Vite。
+      # 复用 dashboard job 的前端产物（已按本品牌构建），避免重复构建 Vite。
       - uses: actions/download-artifact@v8
         with:
-          name: dashboard-dist
+          name: dashboard-dist-${{ matrix.prefix }}
           path: src/octop/dashboard
-
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-          python-version: "3.12"
 
       - name: Cache python-build-standalone downloads
         continue-on-error: true
@@ -272,10 +309,12 @@ jobs:
             verify_no_homebrew_dylibs "${staging}/packages" "${{ matrix.plat }}"
           fi
 
-      # archive:false 原样上传 zip，避免 zip-in-zip。
-      - uses: actions/upload-artifact@v7
+      # apply_brand 已把 portable 产物名前缀改为 <prefix>（见 _common.sh）。
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v7
         with:
-          path: desktop/portable/release/Octop-portable-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.zip
+          name: ${{ matrix.prefix }}-portable-${{ matrix.plat }}
+          path: desktop/portable/release/${{ matrix.prefix }}-portable-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.zip
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -284,7 +323,7 @@ jobs:
         run: |
           set -euo pipefail
           plat="${{ matrix.plat }}"
-          zip="desktop/portable/release/Octop-portable-${plat}-${OCTOP_VERSION}.zip"
+          zip="desktop/portable/release/${{ matrix.prefix }}-portable-${plat}-${OCTOP_VERSION}.zip"
           rm -rf desktop/src/resources/portable
           mkdir -p desktop/src/resources/portable
           test -f "desktop/portable/release/Octop-${plat}/packages/octop/dashboard/index.html"
@@ -355,54 +394,62 @@ jobs:
           if [[ "${{ matrix.arch }}" == amd64 ]]; then arch=--x64; else arch=--arm64; fi
           pnpm exec electron-builder --config electron-builder.config.ts "$target" "$arch" --publish never
 
-      # archive:false 保留原始安装包；同一平台不同格式分开上传（一个 artifact 一个文件）。
-      - uses: actions/upload-artifact@v7
+      # apply_brand 已把 installer 文件名前缀改为 <prefix>（见 electron-builder.config.ts）。
+      - name: Upload macOS installers
         if: startsWith(matrix.plat, 'darwin-')
+        uses: actions/upload-artifact@v7
         with:
-          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.dmg
+          name: ${{ matrix.prefix }}-desktop-${{ matrix.plat }}-dmg
+          path: desktop/src/release/${{ matrix.prefix }}-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.dmg
           archive: false
           if-no-files-found: error
           retention-days: 14
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload macOS zip
         if: startsWith(matrix.plat, 'darwin-')
+        uses: actions/upload-artifact@v7
         with:
-          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.zip
+          name: ${{ matrix.prefix }}-desktop-${{ matrix.plat }}-zip
+          path: desktop/src/release/${{ matrix.prefix }}-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.zip
           archive: false
           if-no-files-found: error
           retention-days: 14
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload Windows installer
         if: startsWith(matrix.plat, 'windows-')
+        uses: actions/upload-artifact@v7
         with:
-          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.exe
+          name: ${{ matrix.prefix }}-desktop-${{ matrix.plat }}-exe
+          path: desktop/src/release/${{ matrix.prefix }}-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.exe
           archive: false
           if-no-files-found: error
           retention-days: 14
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload Linux deb
         if: startsWith(matrix.plat, 'linux-')
+        uses: actions/upload-artifact@v7
         with:
-          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.deb
+          name: ${{ matrix.prefix }}-desktop-${{ matrix.plat }}-deb
+          path: desktop/src/release/${{ matrix.prefix }}-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.deb
           archive: false
           if-no-files-found: error
           retention-days: 14
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload Linux rpm
         if: startsWith(matrix.plat, 'linux-')
+        uses: actions/upload-artifact@v7
         with:
-          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.rpm
+          name: ${{ matrix.prefix }}-desktop-${{ matrix.plat }}-rpm
+          path: desktop/src/release/${{ matrix.prefix }}-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.rpm
           archive: false
           if-no-files-found: error
           retention-days: 14
 
   # ─────────────────────────────────────────────────────────────────────────
-  # 汇总全部产物到一个 GitHub Release（创建或更新）。
+  # 每个品牌各发一个 Release：下载 <prefix>-* 产物，tag = <prefix>-v<version>。
   release:
-    name: Publish artifacts to GitHub Release
-    needs: [dashboard, web-wheel, select-platforms, desktop]
-    # always(): 即使 component=web 时 desktop 被跳过、或 component=desktop 时
-    # web-wheel 被跳过，仍要把已构建的产物发到 Release。
+    name: Publish ${{ matrix.display }} to Release
+    needs: [prepare, dashboard, web-wheel, desktop]
     if: >-
       always() && !cancelled() &&
       inputs.upload_release == true &&
@@ -410,44 +457,31 @@ jobs:
       (needs.web-wheel.result == 'success' || needs.web-wheel.result == 'skipped') &&
       (needs.desktop.result == 'success' || needs.desktop.result == 'skipped')
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.brands) }}
     permissions:
       contents: write
       actions: read
     steps:
       - uses: actions/checkout@v5
 
-      - name: Resolve release tag & version
+      - name: Resolve version
         id: rel
         run: |
           set -euo pipefail
           VER=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pyproject.toml | head -1)
-          echo "version=${VER}"
-          tag="${{ inputs.release_tag }}"
-          if [[ -z "$tag" ]]; then tag="v${VER}"; fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "release tag=${tag}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${{ matrix.prefix }}-v${VER}" >> "$GITHUB_OUTPUT"
+          echo "release tag=${{ matrix.prefix }}-v${VER}"
 
       # v8 的 skip-decompress 保持 archive:false 上传的原始 zip/dmg/exe 不被解开。
       - uses: actions/download-artifact@v8
         with:
-          pattern: Octop-*
+          pattern: ${{ matrix.prefix }}-*
           path: release-assets
           merge-multiple: true
           skip-decompress: true
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: web-dist
-          path: release-assets
-          merge-multiple: true
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: dashboard-static
-          path: release-assets
-          merge-multiple: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: List release assets
@@ -465,7 +499,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.rel.outputs.tag }}
-          name: Octop ${{ steps.rel.outputs.version }}
+          name: ${{ matrix.display }} ${{ steps.rel.outputs.version }}
           files: release-assets/*
           fail_on_unmatched_files: true
           generate_release_notes: false

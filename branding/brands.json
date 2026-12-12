@@ -1,0 +1,43 @@
+{
+  "_comment": "品牌配置清单。workflow 会为 products 里的每一项各构建一套 web + 客户端，并发布到各自的 Release。改成你自己的品牌即可，无需改 workflow。字段说明见 branding/README.md。",
+  "products": [
+    {
+      "id": "brand-a",
+      "display_name": "星海",
+      "short_name": "星海",
+      "description": "星海 AI 助手 — 更聪明的自托管智能助理",
+      "artifact_prefix": "StarSea",
+      "app_id": "com.example.starsea",
+      "package_name": "starsea",
+      "executable_name": "starsea",
+      "author": "StarSea Team",
+      "homepage": "https://example.com/starsea",
+      "assets": "branding/brand-a/assets",
+      "theme": {
+        "light": "#ffffff",
+        "dark": "#1a1c28",
+        "manifest_background": "#0f1117",
+        "manifest_theme": "#ffffff"
+      }
+    },
+    {
+      "id": "brand-b",
+      "display_name": "云舟",
+      "short_name": "云舟",
+      "description": "云舟 AI 助手 — 更聪明的自托管智能助理",
+      "artifact_prefix": "CloudBoat",
+      "app_id": "com.example.cloudboat",
+      "package_name": "cloudboat",
+      "executable_name": "cloudboat",
+      "author": "CloudBoat Team",
+      "homepage": "https://example.com/cloudboat",
+      "assets": "branding/brand-b/assets",
+      "theme": {
+        "light": "#ffffff",
+        "dark": "#141821",
+        "manifest_background": "#10131b",
+        "manifest_theme": "#ffffff"
+      }
+    }
+  ]
+}
