@@ -1,0 +1,389 @@
+name: Build Web & Desktop Artifacts
+
+# 从上游 fork 的仓库里一键打包 Web 端 + 桌面客户端，产物全部作为
+# GitHub Actions artifacts 上传，不依赖 COS / PyPI 等外部密钥。
+#
+# 触发方式：纯手动 workflow_dispatch，产物作为 Actions artifacts 保存，
+#   不写 Release、不依赖任何外部密钥，因此不会与官方 release.yml /
+#   octop-desktop.yml 的 v* tag 发版流程重复构建。
+#
+# 构建产物（均可在工作流运行页下载）：
+#   - web-dist:            octop-<ver>.whl + octop-<ver>.tar.gz（含 web 控制台）
+#   - dashboard-static:    Octop-dashboard-static-<ver>.zip（纯前端静态文件）
+#   - Octop-portable-*:    green portable zip（每个平台一个）
+#   - Octop-desktop-*:     原生安装包（mac dmg/zip、win exe、linux deb/rpm）
+#
+# 说明：桌面端步骤与官方 octop-desktop.yml 一致，但去掉了 Release/COS 上传，
+# 只保留打包；action 版本沿用官方挑选的 node24 主版本。
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: "Build scope: all / web / desktop"
+        type: choice
+        options:
+          - all
+          - web
+          - desktop
+        default: all
+      platforms:
+        description: "Desktop platforms (comma-separated, or 'all' for all 6)"
+        type: string
+        default: "windows-amd64,darwin-arm64,linux-amd64"
+
+permissions:
+  contents: read
+
+# 同一 ref 上的重复手动触发互相取消，避免浪费 runner。
+concurrency:
+  group: build-artifacts-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # python-build-standalone 固定版本，与官方发版一致（见 octop-desktop.yml）。
+  PBS_BASE_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20251209
+  PBS_TAG: "20251209"
+  PBS_PY: "3.12.12"
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────
+  # 前端只构建一次，web 与 desktop 两个方向都复用这份产物。
+  dashboard:
+    name: Build dashboard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          # Dashboard 固定在 Node 20（与 deploy/docker/Dockerfile + release.yml 一致）。
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Build frontend → src/octop/dashboard
+        run: make build-frontend
+
+      - name: Read version
+        run: |
+          set -euo pipefail
+          VER=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pyproject.toml | head -1)
+          echo "OCTOP_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "version=${VER}"
+
+      - name: Zip dashboard static files
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          (cd src/octop/dashboard && zip -qr "$GITHUB_WORKSPACE/artifacts/Octop-dashboard-static-${OCTOP_VERSION}.zip" .)
+          ls -lh artifacts/
+
+      # dashboard-dist 供 web-wheel / desktop 复用（见官方 octop-desktop.yml 的下载路径）。
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dashboard-dist
+          path: src/octop/dashboard/
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dashboard-static
+          path: artifacts/Octop-dashboard-static-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  # wheel + sdist（web 控制台已编译进 wheel，pip 安装后 octop run 即提供 web 服务）。
+  web-wheel:
+    name: Build web wheel + sdist
+    if: ${{ inputs.component == 'all' || inputs.component == 'web' }}
+    needs: dashboard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dashboard-dist
+          path: src/octop/dashboard
+
+      - name: Build wheel + sdist
+        run: make build-wheel
+
+      - name: List distributions
+        run: ls -lh dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # 只在真正需要打包桌面端时生成 matrix；空矩阵用占位项 + has_platforms 跳过。
+  select-platforms:
+    name: Select desktop platforms
+    if: ${{ inputs.component == 'all' || inputs.component == 'desktop' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+      has_platforms: ${{ steps.set.outputs.has_platforms }}
+    steps:
+      - id: set
+        env:
+          COMPONENT: ${{ inputs.component }}
+          PLATFORMS: ${{ inputs.platforms || 'windows-amd64,darwin-arm64,linux-amd64' }}
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import json
+          import os
+
+          # 可选：input 填 "all" 时展开到官方全部 6 个变体。
+          all_plats = {
+              "linux-amd64": "ubuntu-24.04",
+              "linux-arm64": "ubuntu-24.04-arm",
+              "darwin-arm64": "macos-15",
+              "darwin-amd64": "macos-15-intel",
+              "windows-amd64": "windows-latest",
+              "windows-arm64": "windows-11-arm",
+          }
+          component = (os.environ.get("COMPONENT") or "all").lower()
+          raw = (os.environ.get("PLATFORMS") or "all").lower().replace(" ", "")
+          if component == "web":
+              wanted = []
+          elif raw == "all":
+              wanted = list(all_plats)
+          else:
+              wanted = [p for p in raw.split(",") if p]
+              unknown = [p for p in wanted if p not in all_plats]
+              if unknown:
+                  raise SystemExit(f"unknown platform(s): {', '.join(unknown)}")
+          selected = [{"plat": p, "os": all_plats[p], "arch": p.rsplit("-", 1)[1]} for p in wanted]
+          has = "true" if selected else "false"
+          matrix = {"include": selected or [{"plat": "none", "os": "ubuntu-24.04", "arch": "none"}]}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+              fh.write(f"has_platforms={has}\n")
+          print("has_platforms:", has)
+          print(json.dumps(matrix, indent=2))
+          PY
+
+  # 每个原生 runner：green portable zip + Electron 原生安装包，全部作为 artifacts。
+  desktop:
+    name: ${{ matrix.plat }}
+    needs: [dashboard, select-platforms]
+    if: ${{ needs.select-platforms.outputs.has_platforms == 'true' }}
+    runs-on: ${{ matrix.os }}
+    env:
+      # 固定 host 判定，避免 x64 Git Bash 在 arm runner 上误判为交叉编译。
+      GREEN_HOST_PLAT: ${{ matrix.plat }}
+      # 清空签名相关环境变量：本机产物不签名、不公证（与官方一致）。
+      CSC_LINK: ""
+      CSC_KEY_PASSWORD: ""
+      WIN_CSC_LINK: ""
+      WIN_CSC_KEY_PASSWORD: ""
+      APPLE_ID: ""
+      APPLE_APP_SPECIFIC_PASSWORD: ""
+      APPLE_TEAM_ID: ""
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read package version
+        run: |
+          set -euo pipefail
+          VER=$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' pyproject.toml | head -1)
+          echo "OCTOP_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "version=${VER}"
+
+      # 复用 dashboard job 的前端产物，避免每个平台重复构建 Vite。
+      - uses: actions/download-artifact@v8
+        with:
+          name: dashboard-dist
+          path: src/octop/dashboard
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Cache python-build-standalone downloads
+        continue-on-error: true
+        uses: actions/cache@v5
+        with:
+          path: desktop/portable/.cache
+          key: pbs-${{ env.PBS_TAG }}-${{ env.PBS_PY }}-${{ matrix.plat }}
+
+      - name: Bootstrap portable CPython
+        run: bash desktop/portable/bootstrap-runtime.sh "${{ matrix.plat }}"
+
+      - name: Assemble green zip
+        run: |
+          set -euo pipefail
+          echo "GREEN_HOST_PLAT=${GREEN_HOST_PLAT} RUNNER_ARCH=${RUNNER_ARCH:-} uname=$(uname -ms)"
+          bash desktop/portable/package.sh "${{ matrix.plat }}"
+
+      - name: Smoke import (frozen requirements)
+        run: |
+          set -euo pipefail
+          staging="desktop/portable/release/Octop-${{ matrix.plat }}"
+          if [[ -x "${staging}/runtime/bin/python3" ]]; then
+            py="${staging}/runtime/bin/python3"
+          elif [[ -f "${staging}/runtime/python.exe" ]]; then
+            py="${staging}/runtime/python.exe"
+          else
+            echo "python missing under ${staging}/runtime" >&2
+            exit 1
+          fi
+          req_file="desktop/portable/requirements-${{ matrix.plat }}.txt"
+          if [[ ! -f "$req_file" ]]; then
+            echo "frozen requirements missing: ${req_file}" >&2
+            exit 1
+          fi
+          verify_args=(--packages "${staging}/packages" --requirements "$req_file")
+          override_file="desktop/portable/overrides-${{ matrix.plat }}.txt"
+          if [[ -f "$override_file" ]]; then
+            verify_args+=(--overrides "$override_file")
+          fi
+          PYTHONNOUSERSITE=1 "$py" desktop/portable/verify_imports.py "${verify_args[@]}"
+          if [[ "${{ matrix.plat }}" == darwin-* ]]; then
+            REPO_ROOT="$PWD" # shellcheck source=desktop/portable/_common.sh
+            source desktop/portable/_common.sh
+            verify_no_homebrew_dylibs "${staging}/packages" "${{ matrix.plat }}"
+          fi
+
+      # archive:false 原样上传 zip，避免 zip-in-zip。
+      - uses: actions/upload-artifact@v7
+        with:
+          path: desktop/portable/release/Octop-portable-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Stage Electron runtime
+        run: |
+          set -euo pipefail
+          plat="${{ matrix.plat }}"
+          zip="desktop/portable/release/Octop-portable-${plat}-${OCTOP_VERSION}.zip"
+          rm -rf desktop/src/resources/portable
+          mkdir -p desktop/src/resources/portable
+          test -f "desktop/portable/release/Octop-${plat}/packages/octop/dashboard/index.html"
+          if [[ "$plat" == windows-* ]]; then
+            cp "$zip" desktop/src/resources/portable/
+          else
+            inner="desktop/portable/release/Octop-${plat}"
+            if [[ ! -f "${inner}/launch.py" ]]; then
+              echo "expanded portable tree has no launch.py under ${inner}" >&2
+              exit 1
+            fi
+            shopt -s dotglob
+            cp -a "$inner"/. desktop/src/resources/portable/
+            shopt -u dotglob
+            test -x desktop/src/resources/portable/runtime/bin/python3
+            test ! -e desktop/src/resources/portable/*.zip
+          fi
+          if [[ "$plat" == windows-* ]]; then py=python; else py=python3; fi
+          "$py" - "$zip" "$OCTOP_VERSION" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+          import zipfile
+
+          path = pathlib.Path(sys.argv[1])
+          if not zipfile.is_zipfile(path):
+              raise SystemExit(f"not a portable zip: {path}")
+          manifest = {"version": sys.argv[2], "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+          dest = pathlib.Path("desktop/src/resources/portable/portable-version.json")
+          dest.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+          print(f"Bundled {path.name} with SHA-256 {manifest['sha256']}")
+          PY
+          if [[ "$plat" != windows-* ]]; then
+            test -f desktop/src/resources/portable/packages/octop/dashboard/index.html
+          fi
+
+      - uses: actions/setup-node@v5
+        with:
+          # Electron shell 固定 Node 24（桌面专用，与官方一致）。
+          node-version: "24"
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.15.0
+          run_install: false
+
+      - name: Install and check Electron shell
+        working-directory: desktop/src
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run test
+
+      - name: Build native Electron installers
+        working-directory: desktop/src
+        env:
+          OCTOP_PLATFORM: ${{ matrix.plat }}
+        run: |
+          set -euo pipefail
+          pnpm run build
+          case "${{ matrix.plat }}" in
+            darwin-*) target=--mac ;;
+            windows-*) target=--win ;;
+            linux-*) target=--linux ;;
+            *) echo "Unsupported Electron target: ${{ matrix.plat }}" >&2; exit 1 ;;
+          esac
+          if [[ "${{ matrix.arch }}" == amd64 ]]; then arch=--x64; else arch=--arm64; fi
+          pnpm exec electron-builder --config electron-builder.config.ts "$target" "$arch" --publish never
+
+      # archive:false 保留原始安装包；同一平台不同格式分开上传（一个 artifact 一个文件）。
+      - uses: actions/upload-artifact@v7
+        if: startsWith(matrix.plat, 'darwin-')
+        with:
+          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        if: startsWith(matrix.plat, 'darwin-')
+        with:
+          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        if: startsWith(matrix.plat, 'windows-')
+        with:
+          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        if: startsWith(matrix.plat, 'linux-')
+        with:
+          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.deb
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        if: startsWith(matrix.plat, 'linux-')
+        with:
+          path: desktop/src/release/Octop-desktop-${{ matrix.plat }}-${{ env.OCTOP_VERSION }}.rpm
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
