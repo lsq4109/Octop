@@ -6,12 +6,14 @@
 
 ```
 custom/
-├── generate_assets.py          # 从两张源图派生全套图片（CI 自动运行）
+├── generate_assets.py          # 从四张源图派生全套图片（CI 自动运行）
 ├── README.md                   # 本文件
 ├── mczl/                       # 品牌文件夹，名字 = 品牌名（网站/客户端名称）
-│   ├── source/                 # ← 你只需维护这 2 张源图
-│   │   ├── logo_horizontal.png    横版 logo（1522×584 或任意比例）
-│   │   └── icon.png               方形 icon（建议 ≥180×180）
+│   ├── source/                 # ← 你只需维护这 4 张源图
+│   │   ├── 浅色-横版.png          浅色主题横版 logo（深色图案，用于浅色背景）
+│   │   ├── 浅色-竖版.png          浅色主题竖版/方形 logo
+│   │   ├── 深色-横版.png          深色主题横版 logo（浅色图案，用于深色背景）
+│   │   └── 深色-竖版.png          深色主题竖版/方形 logo
 │   ├── brand.json              # 可选：覆盖显示名/前缀/主题色等
 │   └── assets/                 # 自动生成，勿手改（20 张）
 └── ybk/
@@ -21,9 +23,11 @@ custom/
 ## 新增一个品牌
 
 1. 建目录 `custom/<品牌名>/source/`（**文件夹名即品牌名**，如 `mczl`）。
-2. 放入两张源图：
-   - `logo_horizontal.png`：横版 logo，透明底效果最佳。
-   - `icon.png`：方形图标，会作为 favicon / PWA / 桌面 icon / 占位图的主图。
+2. 放入四张源图（**文件名必须完全一致**）：
+   - `浅色-横版.png` / `深色-横版.png`：横版 logo，分别用于浅色 / 深色主题。
+   - `浅色-竖版.png` / `深色-竖版.png`：竖版/方形 logo，作为 icon / 占位图 / loading 的主图。
+   - 命名中的「浅色/深色」指**使用它的背景主题**：浅色版是深色图案、深色版是浅色图案。
+   - 深色版若带纯黑不透明背景，脚本会自动抠成透明（保留白色图案与原色部分）；透明底图原样使用。
 3. （可选）建 `brand.json` 覆盖默认项，见下表。
 4. 本地可先预览生成结果：
    ```bash
@@ -73,12 +77,12 @@ custom/
 
 ## 自动生成的图片（每品牌 20 张）
 
-`generate_assets.py` 从两张源图派生，全部落在 `assets/`：
+`generate_assets.py` 从四张源图派生，全部落在 `assets/`：
 
 | 类别 | 文件 | 用途 |
 | --- | --- | --- |
-| 横版 logo | `logo_horizontal_dark.png` / `_white.png` | **深色/浅色双色调**：亮色主题用 dark，暗色主题用 white（boot 启动页、loading） |
-| 竖版 logo | `logo_vertical_dark.svg` / `_white.svg` | 竖版品牌标（兼容旧引用） |
+| 横版 logo | `logo_horizontal_dark.png` / `_white.png` | 分别由 `浅色-横版` / `深色-横版` 生成；亮色主题用 dark，暗色主题用 white（boot 启动页、loading） |
+| 竖版 logo | `logo_vertical_dark.svg` / `_white.svg` | 分别由 `浅色-竖版` / `深色-竖版` 生成（兼容旧引用） |
 | 图标标 | `logo_mark.svg` / `octop-mark.svg` / `favico.svg` | 侧栏收起图标、客户端错误页、浏览器 favicon |
 | App icon | `apple-touch-icon.png`（180）、`pwa-192.png`、`pwa-512.png`、`icon.png`（512）、`icon.ico`、`icon.icns` | iOS 桌面、PWA、桌面客户端（各平台） |
 | 占位图 | `octop-mascot-empty.png`、`octop-mascot-tasks.png`、`octop-mascot-peek.webp` | 空状态、任务占位、新手引导 |
