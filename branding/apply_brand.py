@@ -250,6 +250,10 @@ def build_replacements(b: dict) -> list[tuple[str, str, str, int]]:
     r += [
         ("desktop/src/main/update/installer.ts",
          "Octop-${tag.replace", f"{prefix}-${{tag.replace", 1),
+        # downloadFilename's empty-name fallback uses the branded prefix, so the
+        # corresponding unit-test expectation must follow it too.
+        ("desktop/src/main/update/installer.test.ts",
+         '"Octop-v1.0.3.dmg"', f'"{prefix}-v1.0.3.dmg"', 1),
         ("desktop/src/main/supervisor/runtime-extractor.ts",
          "Octop-portable-${platformTag}-${version}.zip",
          f"{prefix}-portable-${{platformTag}}-${{version}}.zip".replace("}}.zip", "}.zip"), 1),

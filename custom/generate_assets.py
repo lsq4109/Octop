@@ -35,6 +35,15 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+# Windows runners default stdout/stderr to cp1252, which cannot encode CJK or
+# other non-ASCII characters and crashes on print(). Force UTF-8 everywhere so
+# the same script runs unchanged on Linux/macOS/Windows.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass  # stream has no reconfigure (e.g. captured in-process)
+
 ROOT = Path(__file__).resolve().parents[1]
 CUSTOM = ROOT / "custom"
 
@@ -195,7 +204,7 @@ def generate_brand(brand: str) -> None:
     dark_v = load_rgba(src_dir / "深色-竖版.png")
     dark_h = key_out_black(dark_h)
     dark_v = key_out_black(dark_v)
-    log(f"{brand}: 浅色横={light_h.size} 深色横={dark_h.size} 浅色竖={light_v.size} 深色竖={dark_v.size}")
+    log(f"{brand}: light-h={light_h.size} dark-h={dark_h.size} light-v={light_v.size} dark-v={dark_v.size}")
 
     # 1) Horizontal lockups: app `dark` name <- 浅色 source; `white` <- 深色 source.
     wm_dark = contain(light_h, (753, 289)) if light_h.size != (753, 289) else light_h
