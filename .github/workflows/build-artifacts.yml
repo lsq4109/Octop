@@ -121,7 +121,7 @@ jobs:
               fh.write(f"brands={json.dumps(brands_matrix, separators=(',', ':'))}\n")
               fh.write(f"desktop={json.dumps(desktop_matrix, separators=(',', ':'))}\n")
               fh.write(f"has_platforms={has}\n")
-          print("brands:", [b["id"] for b in brands])
+          print("brands:", [b["brand"] for b in brands])
           print("platforms:", wanted)
           print("desktop jobs:", len(desktop_rows))
           PY
