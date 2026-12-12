@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Apply a branding profile to the checked-out Octop tree.
+"""Apply a custom/ brand to the checked-out Octop tree.
+
+Brands are discovered from directory names under ``custom/``: every child
+folder that contains a ``source/`` directory is one brand, and the folder name
+is the brand id (also the default site / client name).  Each brand folder may
+carry an optional ``brand.json`` to override the display name, artifact prefix,
+app id, theme colors, etc.  Everything else is derived from the folder name.
 
 Usage:
-    python3 branding/apply_brand.py apply  <brand-id> [--env-file GITHUB_ENV]
-    python3 branding/apply_brand.py check  <brand-id>
+    python3 branding/apply_brand.py list                  # JSON list of brands
+    python3 branding/apply_brand.py apply  <id> [--env-file GITHUB_ENV]
+    python3 branding/apply_brand.py check  <id>
 
-`apply` overwrites logo/icon images with the brand's assets and performs exact
-text substitutions (product names, app ids, artifact prefixes, theme colors).
-Every substitution asserts the expected number of matches, so an upstream
-change that shifts the target text fails loudly instead of silently shipping a
-half-branded build.
+`apply` overwrites logo/icon/mascot images from ``custom/<id>/assets`` and
+performs exact text substitutions (product names, app ids, artifact prefixes,
+theme colors).  Every substitution asserts the expected number of matches, so
+an upstream change fails loudly instead of shipping a half-branded build.
 
 Run from anywhere; paths are resolved relative to the repository root.
 """
@@ -18,25 +24,78 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / "branding" / "brands.json"
+CUSTOM = ROOT / "custom"
+
+DEFAULT_THEME = {
+    "light": "#ffffff",
+    "dark": "#1a1c28",
+    "manifest_background": "#0f1117",
+    "manifest_theme": "#ffffff",
+}
 
 
-def load_brands() -> dict:
-    return json.loads(CONFIG.read_text(encoding="utf-8"))
+def _slug(value: str) -> str:
+    """Lowercase ascii identifier usable as a package / app id segment."""
+    s = re.sub(r"[^a-z0-9]+", "", value.lower())
+    return s or "brand"
+
+
+def discover_ids() -> list[str]:
+    if not CUSTOM.is_dir():
+        return []
+    return sorted(
+        d.name
+        for d in CUSTOM.iterdir()
+        if d.is_dir() and (d / "source").is_dir()
+    )
 
 
 def get_brand(brand_id: str) -> dict:
-    brands = load_brands()
-    for b in brands["products"]:
-        if b["id"] == brand_id:
-            return b
-    raise SystemExit(f"unknown brand id: {brand_id} (available: "
-                     f"{', '.join(b['id'] for b in brands['products'])})")
+    ids = discover_ids()
+    if brand_id not in ids:
+        raise SystemExit(
+            f"unknown brand id: {brand_id} (available: {', '.join(ids)})"
+        )
+    folder = CUSTOM / brand_id
+    cfg_path = folder / "brand.json"
+    cfg = {}
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"invalid {cfg_path}: {e}") from e
+
+    slug = _slug(brand_id)
+    prefix = cfg.get("artifact_prefix") or brand_id.upper()
+    theme = dict(DEFAULT_THEME)
+    theme.update(cfg.get("theme") or {})
+
+    b = {
+        "id": brand_id,
+        "display_name": cfg.get("display_name") or brand_id,
+        "short_name": cfg.get("short_name") or cfg.get("display_name") or brand_id,
+        "description": cfg.get("description")
+        or f"{cfg.get('display_name') or brand_id} — 更聪明的自托管智能助理",
+        "artifact_prefix": prefix,
+        "app_id": cfg.get("app_id") or f"com.{slug}.app",
+        "package_name": cfg.get("package_name") or slug,
+        "executable_name": cfg.get("executable_name") or slug,
+        "author": cfg.get("author") or f"{prefix} Team",
+        "homepage": cfg.get("homepage") or f"https://{slug}.example.com",
+        "assets": f"custom/{brand_id}/assets",
+        "theme": theme,
+    }
+    return b
+
+
+def all_brands() -> list[dict]:
+    return [get_brand(i) for i in discover_ids()]
 
 
 def image_map() -> list[tuple[str, list[str]]]:
@@ -64,6 +123,11 @@ def image_map() -> list[tuple[str, list[str]]]:
         ("dmg-background.png", ["desktop/src/resources/dmg-background.png"]),
         ("dmg-background@2x.png", ["desktop/src/resources/dmg-background@2x.png"]),
         ("dmg-background.jpeg", ["desktop/src/resources/dmg-background.jpeg"]),
+        # Mascot / placeholder / loading imagery (user-visible brand surfaces).
+        ("octop-mascot-empty.png", ["dashboard/public/octop-mascot-empty.png"]),
+        ("octop-mascot-tasks.png", ["dashboard/public/octop-mascot-tasks.png"]),
+        ("octop-mascot-peek.webp", ["dashboard/public/octop-mascot-peek.webp"]),
+        ("octop-mascot-type.webp", ["dashboard/public/octop-mascot-type.webp"]),
     ]
 
 
@@ -188,7 +252,7 @@ def build_replacements(b: dict) -> list[tuple[str, str, str, int]]:
          "Octop-${tag.replace", f"{prefix}-${{tag.replace", 1),
         ("desktop/src/main/supervisor/runtime-extractor.ts",
          "Octop-portable-${platformTag}-${version}.zip",
-         f"{prefix}-portable-${{platformTag}}-${{version}}.zip", 1),
+         f"{prefix}-portable-${{platformTag}}-${{version}}.zip".replace("}}.zip", "}.zip"), 1),
     ]
 
     # ---- Portable build: public artifact basenames ----
@@ -201,7 +265,7 @@ def build_replacements(b: dict) -> list[tuple[str, str, str, int]]:
          f'darwin-*) echo "{prefix}-desktop-${{plat}}-${{ver}}.dmg" ;;', 1),
         ("desktop/portable/_common.sh",
          'windows-*) echo "Octop-desktop-${plat}-${ver}.exe" ;;',
-         f'windows-*) echo "{prefix}-desktop-${{plat}}-${{ver}}.exe" ;;', 1),
+         f'windows-*) echo "{prefix}-desktop-${{plat}}-${{ver}}.exe" ;;'.replace("}}.exe", "}.exe"), 1),
         ("desktop/portable/_common.sh",
          'linux-*) echo "Octop-desktop-${plat}-${ver}.tar.gz" ;;',
          f'linux-*) echo "{prefix}-desktop-${{plat}}-${{ver}}.tar.gz" ;;', 1),
@@ -260,8 +324,6 @@ def do_text(b: dict, check_only: bool) -> list[str]:
             if old != new:
                 edits[p] = edits[p].replace(old, new)
         else:
-            # When old == new (e.g. brand color equals upstream default), the
-            # old literal legitimately still appears; only assert the target.
             if n_new < expected or (old != new and n_old != 0):
                 errors.append(f"{path}: check failed (old={n_old}, new={n_new}, "
                               f"expected new>={expected})")
@@ -284,11 +346,23 @@ def env_lines(b: dict) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("command", choices=["apply", "check"])
-    ap.add_argument("brand_id")
+    ap.add_argument("command", choices=["list", "apply", "check"])
+    ap.add_argument("brand_id", nargs="?")
     ap.add_argument("--env-file", help="Append BRAND_* vars to this file (apply only)")
     args = ap.parse_args()
 
+    if args.command == "list":
+        rows = [
+            {"brand": b["id"], "prefix": b["artifact_prefix"],
+             "display": b["display_name"]}
+            for b in all_brands()
+        ]
+        print(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+        return 0
+
+    if not args.brand_id:
+        print("brand_id is required for apply/check", file=sys.stderr)
+        return 1
     brand = get_brand(args.brand_id)
     check_only = args.command == "check"
 

@@ -1,18 +1,21 @@
 name: Build Branded Web & Desktop Artifacts
 
-# 一次运行打包 branding/brands.json 里定义的全部品牌（默认两套），每套都产出
-# Web（wheel + sdist、dashboard 静态包）与桌面客户端（portable zip + 原生安装包），
-# 并分别发布到各自的 GitHub Release，不依赖 COS / PyPI 等外部密钥。
+# 一次运行打包 custom/ 下的全部品牌（文件夹名即品牌名，默认 mczl / ybk），
+# 每套都产出 Web（wheel + sdist、dashboard 静态包）与桌面客户端
+# （portable zip + 原生安装包），并分别发布到各自的 GitHub Release，
+# 不依赖 COS / PyPI 等外部密钥。
 #
-# 品牌切换由 branding/apply_brand.py 完成：按固定文件名覆盖 logo/图标，并对
-# 产品名、appId、产物名前缀、主题色做带断言的精确替换。要加/改品牌，只改
-# branding/brands.json 和对应 branding/<id>/assets/ 里的图片，无需动本文件。
+# 品牌由文件夹自动发现：custom/<品牌名>/source/ 放两张源图（横版 logo +
+# 方形 icon），custom/generate_assets.py 派生出全套图片（icon / 黑白 logo /
+# 占位图 / loading / dmg 背景）到同目录 assets/。branding/apply_brand.py
+# 再按固定文件名覆盖图片，并对产品名、appId、产物名前缀、主题色做带断言的
+# 精确替换。要加品牌，只需建 custom/<新品牌>/source/ 并放两张图，无需动本文件。
 #
 # 触发方式：纯手动 workflow_dispatch。
 #   - platforms:       要构建的桌面平台（逗号分隔，或 all 表示全部 6 个）
 #   - upload_release:  true=发布到各自 Release；false=只产出 Actions artifacts
 #
-# Release 隔离：tag = <artifact_prefix>-v<version>（如 StarSea-v1.0.3b12），
+# Release 隔离：tag = <artifact_prefix>-v<version>（如 MCZL-v1.0.3b12），
 #   artifact 与产物文件名也带 <artifact_prefix>，两套品牌互不覆盖。
 
 on:
@@ -62,6 +65,8 @@ jobs:
           python3 <<'PY'
           import json
           import os
+          import subprocess
+          import sys
 
           all_plats = {
               "linux-amd64": "ubuntu-24.04",
@@ -71,18 +76,22 @@ jobs:
               "windows-amd64": "windows-latest",
               "windows-arm64": "windows-11-arm",
           }
-          brands = json.load(open("branding/brands.json", encoding="utf-8"))["products"]
+          # 品牌来自 custom/ 下含 source/ 的文件夹名（自动发现）。
+          raw_brands = subprocess.check_output(
+              [sys.executable, "branding/apply_brand.py", "list"], text=True
+          )
+          brands = json.loads(raw_brands)
           if not brands:
-              raise SystemExit("no brands configured in branding/brands.json")
-          ids = [b["id"] for b in brands]
-          prefixes = [b["artifact_prefix"] for b in brands]
+              raise SystemExit("no brands found under custom/ (each brand needs a source/ folder)")
+          ids = [b["brand"] for b in brands]
+          prefixes = [b["prefix"] for b in brands]
           if len(set(ids)) != len(ids) or len(set(prefixes)) != len(prefixes):
-              raise SystemExit("brand ids and artifact_prefix must be unique")
+              raise SystemExit("brand folder names and artifact_prefix must be unique")
 
           # dashboard / web-wheel 只需品牌维度。
           brand_rows = [
-              {"brand": b["id"], "prefix": b["artifact_prefix"],
-               "display": b["display_name"]}
+              {"brand": b["brand"], "prefix": b["prefix"],
+               "display": b["display"]}
               for b in brands
           ]
           brands_matrix = {"include": brand_rows}
@@ -97,8 +106,8 @@ jobs:
               if unknown:
                   raise SystemExit(f"unknown platform(s): {', '.join(unknown)}")
           desktop_rows = [
-              {"brand": b["id"], "prefix": b["artifact_prefix"],
-               "display": b["display_name"], "plat": p,
+              {"brand": b["brand"], "prefix": b["prefix"],
+               "display": b["display"], "plat": p,
                "os": all_plats[p], "arch": p.rsplit("-", 1)[1]}
               for b in brands for p in wanted
           ]
@@ -133,6 +142,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+
+      - name: Generate brand assets from source images
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet Pillow
+          python3 custom/generate_assets.py "${{ matrix.brand }}"
 
       - name: Apply brand
         run: |
@@ -244,6 +259,12 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.12"
+
+      - name: Generate brand assets from source images
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet Pillow
+          python custom/generate_assets.py "${{ matrix.brand }}"
 
       - name: Apply brand
         run: |
