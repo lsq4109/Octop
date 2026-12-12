@@ -257,6 +257,11 @@ def build_replacements(b: dict) -> list[tuple[str, str, str, int]]:
         ("desktop/src/main/supervisor/runtime-extractor.ts",
          "Octop-portable-${platformTag}-${version}.zip",
          f"{prefix}-portable-${{platformTag}}-${{version}}.zip".replace("}}.zip", "}.zip"), 1),
+        # portableZipName()'s return value is branded, so its unit-test
+        # expectation must follow the prefix too.
+        ("desktop/src/main/supervisor/runtime-extractor.test.ts",
+         '"Octop-portable-windows-amd64-1.0.3b4.zip"',
+         f'"{prefix}-portable-windows-amd64-1.0.3b4.zip"', 1),
     ]
 
     # ---- Portable build: public artifact basenames ----
